@@ -7,12 +7,15 @@ import com.collaborativenotes.repository.NoteRepository;
 import com.collaborativenotes.repository.NoteShareRepository;
 import com.collaborativenotes.repository.NotificationRepository;
 import com.collaborativenotes.repository.UserRepository;
+import com.collaborativenotes.repository.NoteVersionRepository;
+import com.collaborativenotes.model.NoteVersion;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,11 +29,48 @@ public class NoteController {
     @Autowired private UserRepository userRepository;
     @Autowired private NoteShareRepository noteShareRepository;
     @Autowired private NotificationRepository notificationRepository;
+    @Autowired private NoteVersionRepository noteVersionRepository;
 
     private User getCurrentUser() {
         String email = SecurityContextHolder.getContext().getAuthentication().getName();
         return userRepository.findByEmail(email).orElseThrow();
     }
+
+    private void saveNoteVersion(Note note, Long userId, boolean forceNew) {
+        List<NoteVersion> versions = noteVersionRepository.findByNoteIdOrderByVersionNumberDesc(note.getId());
+        NoteVersion latest = versions.isEmpty() ? null : versions.get(0);
+        
+        if (latest != null) {
+            boolean contentChanged = !String.valueOf(note.getContent()).equals(String.valueOf(latest.getContent()));
+            boolean titleChanged = !String.valueOf(note.getTitle()).equals(String.valueOf(latest.getTitle()));
+            
+            if (!contentChanged && !titleChanged) {
+                return; // No changes
+            }
+            
+            boolean within5Mins = ChronoUnit.MINUTES.between(latest.getChangedAt(), LocalDateTime.now()) < 5;
+            boolean sameUser = userId.equals(latest.getChangedBy());
+            
+            if (!forceNew && within5Mins && sameUser) {
+                latest.setTitle(note.getTitle());
+                latest.setContent(note.getContent());
+                latest.setChangedAt(LocalDateTime.now());
+                noteVersionRepository.save(latest);
+                return;
+            }
+        }
+        
+        int nextVersionNumber = latest == null ? 1 : latest.getVersionNumber() + 1;
+        NoteVersion newVersion = new NoteVersion();
+        newVersion.setNoteId(note.getId());
+        newVersion.setTitle(note.getTitle());
+        newVersion.setContent(note.getContent());
+        newVersion.setChangedBy(userId);
+        newVersion.setVersionNumber(nextVersionNumber);
+        newVersion.setChangedAt(LocalDateTime.now());
+        noteVersionRepository.save(newVersion);
+    }
+
 
     // GET all non-draft, non-trashed notes
     @GetMapping
@@ -118,7 +158,9 @@ public class NoteController {
         note.setOwnerId(user.getId());
         note.setCreatedAt(LocalDateTime.now());
         note.setUpdatedAt(LocalDateTime.now());
-        return noteRepository.save(note);
+        Note savedNote = noteRepository.save(note);
+        saveNoteVersion(savedNote, user.getId(), true);
+        return savedNote;
     }
 
     // GET note by ID
@@ -148,7 +190,10 @@ public class NoteController {
             note.setContent(noteDetails.getContent());
             if (noteDetails.getIsDraft() != null) note.setIsDraft(noteDetails.getIsDraft());
             if (noteDetails.getFolderId() != null) note.setFolderId(noteDetails.getFolderId());
-            return ResponseEntity.ok(noteRepository.save(note));
+            note.setUpdatedAt(LocalDateTime.now());
+            Note savedNote = noteRepository.save(note);
+            saveNoteVersion(savedNote, currentUser.getId(), false);
+            return ResponseEntity.ok(savedNote);
         }).orElse(ResponseEntity.notFound().build());
     }
 
@@ -224,6 +269,112 @@ public class NoteController {
                 result.put("permission", share != null ? share.getPermission() : "NONE");
             }
             return ResponseEntity.ok(result);
+        }).orElse(ResponseEntity.notFound().build());
+    }
+
+    // GET versions for a note
+    @GetMapping("/{id}/versions")
+    public ResponseEntity<List<Map<String, Object>>> getNoteVersions(@PathVariable Long id) {
+        User currentUser = getCurrentUser();
+        return noteRepository.findById(id).map(note -> {
+            // Permission check: Viewers, Editors, Owners can see history
+            if (!note.getOwnerId().equals(currentUser.getId())) {
+                NoteShare share = noteShareRepository
+                    .findByNoteIdAndSharedWithUserId(id, currentUser.getId())
+                    .orElse(null);
+                if (share == null) {
+                    return ResponseEntity.status(403).<List<Map<String, Object>>>build();
+                }
+            }
+
+            List<NoteVersion> versions = noteVersionRepository.findByNoteIdOrderByVersionNumberDesc(id);
+            List<Map<String, Object>> result = versions.stream().map(v -> {
+                Map<String, Object> map = new HashMap<>();
+                map.put("id", v.getId());
+                map.put("noteId", v.getNoteId());
+                map.put("versionNumber", v.getVersionNumber());
+                map.put("title", v.getTitle());
+                map.put("changedAt", v.getChangedAt());
+                map.put("changedBy", v.getChangedBy());
+
+                User author = userRepository.findById(v.getChangedBy()).orElse(null);
+                map.put("authorName", author != null ? author.getName() : "Unknown User");
+                
+                // Do not include content in the list payload to save bandwidth
+                return map;
+            }).collect(Collectors.toList());
+
+            return ResponseEntity.ok(result);
+        }).orElse(ResponseEntity.notFound().build());
+    }
+
+    // GET specific version
+    @GetMapping("/{id}/versions/{versionId}")
+    public ResponseEntity<Map<String, Object>> getNoteVersion(@PathVariable Long id, @PathVariable Long versionId) {
+        User currentUser = getCurrentUser();
+        return noteRepository.findById(id).map(note -> {
+            // Permission check
+            if (!note.getOwnerId().equals(currentUser.getId())) {
+                NoteShare share = noteShareRepository
+                    .findByNoteIdAndSharedWithUserId(id, currentUser.getId())
+                    .orElse(null);
+                if (share == null) {
+                    return ResponseEntity.status(403).<Map<String, Object>>build();
+                }
+            }
+
+            return noteVersionRepository.findById(versionId).map(v -> {
+                if (!v.getNoteId().equals(id)) {
+                    return ResponseEntity.badRequest().<Map<String, Object>>build();
+                }
+
+                Map<String, Object> result = new HashMap<>();
+                result.put("id", v.getId());
+                result.put("noteId", v.getNoteId());
+                result.put("versionNumber", v.getVersionNumber());
+                result.put("title", v.getTitle());
+                result.put("content", v.getContent());
+                result.put("changedAt", v.getChangedAt());
+                result.put("changedBy", v.getChangedBy());
+
+                User author = userRepository.findById(v.getChangedBy()).orElse(null);
+                result.put("authorName", author != null ? author.getName() : "Unknown User");
+
+                return ResponseEntity.ok(result);
+            }).orElse(ResponseEntity.notFound().build());
+        }).orElse(ResponseEntity.notFound().build());
+    }
+
+    // POST restore version
+    @PostMapping("/{id}/versions/{versionId}/restore")
+    public ResponseEntity<?> restoreNoteVersion(@PathVariable Long id, @PathVariable Long versionId) {
+        User currentUser = getCurrentUser();
+        return noteRepository.findById(id).map(note -> {
+            // Permission check: Must be OWNER or EDIT to restore
+            if (!note.getOwnerId().equals(currentUser.getId())) {
+                NoteShare share = noteShareRepository
+                    .findByNoteIdAndSharedWithUserId(id, currentUser.getId())
+                    .orElse(null);
+                if (share == null || !"EDIT".equals(share.getPermission())) {
+                    return ResponseEntity.status(403).build();
+                }
+            }
+
+            return noteVersionRepository.findById(versionId).map(version -> {
+                if (!version.getNoteId().equals(id)) {
+                    return ResponseEntity.badRequest().build();
+                }
+
+                note.setTitle(version.getTitle());
+                note.setContent(version.getContent());
+                note.setUpdatedAt(LocalDateTime.now());
+                Note savedNote = noteRepository.save(note);
+                
+                // Force a new version creation for "Restore"
+                saveNoteVersion(savedNote, currentUser.getId(), true);
+                
+                return ResponseEntity.ok(savedNote);
+            }).orElse(ResponseEntity.notFound().build());
         }).orElse(ResponseEntity.notFound().build());
     }
 }

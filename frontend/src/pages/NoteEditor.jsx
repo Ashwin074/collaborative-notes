@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Share2, Sparkles, X, Save, ArrowLeft, Trash2, Bold, Italic, Heading1, Heading2, List, Eye } from 'lucide-react';
+import { Share2, Sparkles, X, Save, ArrowLeft, Trash2, Bold, Italic, Heading1, Heading2, List, Eye, Clock } from 'lucide-react';
 import api from '../api/api';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
@@ -182,6 +182,13 @@ function NoteEditor() {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => navigate(`/notes/${id}/history`)}
+            className="px-3 py-2 text-slate-600 font-medium rounded-lg hover:bg-slate-100 transition flex items-center gap-2"
+          >
+            <Clock className="w-4 h-4" /> History
+          </button>
+
           {myPermission === 'VIEW' && (
             <span className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg text-xs font-semibold">
               <Eye className="w-3.5 h-3.5" /> View only
